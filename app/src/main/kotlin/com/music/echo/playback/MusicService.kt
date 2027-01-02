@@ -191,8 +191,10 @@ import echo.music.iad1tya.playback.queues.YouTubePlaylistQueue
 import echo.music.iad1tya.playback.queues.YouTubeQueue
 import echo.music.iad1tya.playback.queues.filterBlockedArtists
 import echo.music.iad1tya.playback.queues.filterExplicit
+import echo.music.iad1tya.playback.queues.filterSavedQueue
 import echo.music.iad1tya.playback.queues.filterVideoSongs
 import echo.music.iad1tya.playback.queues.isByBlockedArtist
+import echo.music.iad1tya.playback.queues.nextAllowedPage
 import echo.music.iad1tya.ui.screens.settings.DiscordPresenceManager
 import echo.music.iad1tya.utils.CoilBitmapLoader
 import echo.music.iad1tya.utils.NetworkConnectivityObserver
@@ -2266,8 +2268,15 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
         withContext(Dispatchers.Main) {
           if (!isActive) return@withContext
 
+          val blockedArtists = dataStore.get(BlockedArtistsKey, emptySet())
+
           if (persistAutomix != null) {
-            runCatching { automixItems.value = persistAutomix.items.map { it.toMediaItem() } }
+            runCatching {
+              automixItems.value =
+                persistAutomix.items
+                  .map { it.toMediaItem() }
+                  .filterBlockedArtists(blockedArtists)
+            }
           }
 
           if (persistPlayerState != null) {
@@ -2276,7 +2285,35 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
 
           if (persistQueue != null && !queueTakenOver) {
             runCatching {
-              val restoredQueue = persistQueue.toQueue()
+              // Blocked songs come out before restoring, so the saved indices can be re-pointed.
+              val isBlocked = { item: echo.music.iad1tya.models.MediaMetadata ->
+                item.toMediaItem().isByBlockedArtist(blockedArtists)
+              }
+              val saved =
+                filterSavedQueue(
+                  persistQueue.items,
+                  persistQueue.mediaItemIndex,
+                  persistQueue.shuffledIndices,
+                  isBlocked,
+                )
+              val savedCurrent =
+                persistPlayerState?.let {
+                  filterSavedQueue(
+                    persistQueue.items,
+                    it.currentMediaItemIndex,
+                    persistQueue.shuffledIndices,
+                    isBlocked,
+                  )
+                }
+              val restoredQueue =
+                persistQueue
+                  .copy(
+                    items = saved.items,
+                    mediaItemIndex = saved.currentIndex,
+                    position = if (saved.currentKept) persistQueue.position else 0L,
+                    shuffledIndices = saved.shuffledIndices,
+                  )
+                  .toQueue()
               this@MusicService.restoredQueue = restoredQueue
               // The queue was playing mixed: it goes on mixed, as if Mix had been pressed on it.
               val mixState = runCatching { filesDir.resolve(PERSISTENT_MIX_FILE).readText().trim() }.getOrNull()
@@ -2288,18 +2325,19 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
                 playQueue(
                   queue = restoredQueue,
                   playWhenReady = false,
-                  restoredShuffledIndices = persistQueue.shuffledIndices,
+                  restoredShuffledIndices = saved.shuffledIndices,
                 )
               playJob.join()
 
               if (
                 !queueTakenOver &&
                   persistPlayerState != null &&
-                  persistPlayerState.currentMediaItemIndex < player.mediaItemCount
+                  savedCurrent != null &&
+                  savedCurrent.currentIndex < player.mediaItemCount
               ) {
                 player.seekTo(
-                  persistPlayerState.currentMediaItemIndex,
-                  persistPlayerState.currentPosition,
+                  savedCurrent.currentIndex,
+                  if (savedCurrent.currentKept) persistPlayerState.currentPosition else 0L,
                 )
               }
               currentMediaMetadata.value = player.currentMetadata
@@ -3275,7 +3313,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     playWhenReady: Boolean,
     restoredShuffledIndices: List<Int>?,
   ) {
-    val initialStatus =
+    val firstStatus =
       withContext(Dispatchers.IO) {
         queue
           .getInitialStatus()
@@ -3289,6 +3327,17 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
             dataStore.get(BlockedArtistsKey, emptySet()),
             keepMediaId = queue.preloadItem?.id,
           )
+      }
+    // Blocking can leave nothing to play after the first page: go on to the pages that follow.
+    val initialStatus =
+      if (
+        dataStore.get(BlockedArtistsKey, emptySet()).isNotEmpty() &&
+          firstStatus.items.none { it.mediaId != queue.preloadItem?.id }
+      ) {
+        val more = withContext(Dispatchers.IO) { nextPlayablePage(queue) }
+        firstStatus.copy(items = firstStatus.items + more)
+      } else {
+        firstStatus
       }
     if (queue.preloadItem != null && player.playbackState == STATE_IDLE) return
     if (initialStatus.title != null) {
@@ -3730,6 +3779,22 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     pauseAtEndOwner = if (pause) queue else null
     player.pauseAtEndOfMediaItems = pause
   }
+
+  /** The queue's next songs that pass the filters, skipping pages where none do. */
+  private suspend fun nextPlayablePage(queue: Queue): List<MediaItem> =
+    nextAllowedPage(
+      hasNextPage = queue::hasNextPage,
+      fetch = queue::nextPage,
+      filter = { page ->
+        page
+          .filterExplicit(dataStore.get(HideExplicitKey, false))
+          .filterVideoSongs(
+            dataStore.get(HideVideoSongsKey, false) ||
+              dataStore.get(echo.music.iad1tya.constants.DataSaverEnabledKey, false),
+          )
+          .filterBlockedArtists(dataStore.get(BlockedArtistsKey, emptySet()))
+      },
+    )
 
   /** Drops blocked artists from a batch of songs. A single song picked by hand is left alone. */
   private fun withoutBlockedArtists(items: List<MediaItem>): List<MediaItem> =
@@ -4467,17 +4532,7 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
       loadMoreQueue = queueAtStart
       loadMoreJob =
         scope.launch(SilentHandler) {
-          val mediaItems =
-            withContext(Dispatchers.IO) {
-              queueAtStart
-                .nextPage()
-                .filterExplicit(dataStore.get(HideExplicitKey, false))
-                .filterVideoSongs(
-                  dataStore.get(HideVideoSongsKey, false) ||
-                    dataStore.get(echo.music.iad1tya.constants.DataSaverEnabledKey, false),
-                )
-                .filterBlockedArtists(dataStore.get(BlockedArtistsKey, emptySet()))
-            }
+          val mediaItems = withContext(Dispatchers.IO) { nextPlayablePage(queueAtStart) }
           if (
             isActive &&
               player.playbackState != STATE_IDLE &&
